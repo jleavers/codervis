@@ -146,8 +146,9 @@ listing is what a second check reads to decide that a requirement file is one of
 repository ships, and it now matches the *filename* anywhere in the tree rather than only at
 the root, so a seventh in a subdirectory fails rather than going unnoticed.
 The locks are compiled `--universal` against
-`--python-version 3.13`, which is the floor CI runs and not the target: the image is Python
-3.15, and a universal resolve is what makes one set of artefacts serve both. Dependabot's pip
+`--python-version 3.13`, which is the floor a contributor's venv may run and not the target:
+CI and the image run Python 3.15, and a universal resolve is what makes one set of artefacts
+serve both. Dependabot's pip
 PRs are the exception to "regenerate with the header's command": its updater drops
 `--universal`, and `tests/test_dependency_lock.py` fails the result.
 `python tools/relock.py <PR>` redoes such a PR's locks properly and shows what moved;
