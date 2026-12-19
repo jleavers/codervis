@@ -224,7 +224,7 @@ COMMAND_SEPARATORS = ("&&", "||", ";", "|")
 #: real byte or f-string literal, where taking the prefix off is the right answer.
 #:
 #: The prefix is `{0,2}` and not `*` because two is as long as a string prefix gets: `r`, `b`,
-#: `u`, `f` and `t` -- the last of those PEP 750's, so it needs the 3.14 the `Dockerfile` pins --
+#: `u`, `f` and `t` -- the last of those PEP 750's, new in 3.14, which the `Dockerfile` image has --
 #: in at most two letters. Which *pairs* Python actually accepts is not checked, since `bf"…"` is
 #: not a command either way; the bound is on the length, and that is what does the work. Left
 #: unbounded, the class matched a *word* built only from those letters however long, so ``Ruff's``
