@@ -322,7 +322,7 @@ bridge, and this one about your network reaching the **container**.
   agree with the runtime lock package for package, so those environments are one
   set of artefacts rather than three resolutions of it. The base image is pinned
   by digest
-  rather than by the `python:3.14-slim` tag, so the `pip` and the CA bundle the
+  rather than by the `python:3.15-slim` tag, so the `pip` and the CA bundle the
   build uses are fixed too. Nothing is fetched from a CDN at page load: the
   dashboard serves its own three static files and no others, and there is no
   Swagger or ReDoc page here to load one. Dependabot moves the locks and the

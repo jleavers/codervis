@@ -17,7 +17,7 @@ permissions:
 
 env:
   # Starlette's TestClient currently hangs under Python 3.14. The Docker job
-  # still smoke-tests the production Python 3.14 image from Dockerfile.
+  # still smoke-tests the production Python 3.15 image from Dockerfile.
   PYTHON_VERSION: "3.13"
   NODE_VERSION: "24"
 
