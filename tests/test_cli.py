@@ -21,11 +21,13 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app import cli, main
+from app.refresh import SourceRefresher
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -402,7 +404,9 @@ def test_a_body_that_is_not_a_payload_is_invalid(stub, body) -> None:
 @pytest.mark.parametrize(
     "setting",
     [None, "", "localhost,127.0.0.1,::1", "localhost,127.0.0.1,::1,192.168.1.10", "dash.lan",
-     "DASH.LAN.", "dash.lan:8765", "*", "[::1]", "::1, dash.lan", "*.example.com dash.lan"],
+     "DASH.LAN.", "dash.lan:8765", "*", "[::1]", "::1, dash.lan", "*.example.com dash.lan",
+     # Entries the server reduces to nothing and drops, ahead of one it serves.
+     "[::1 dash.lan", ":8765 dash.lan", ". dash.lan", "[] dash.lan"],
 )
 def test_the_host_sent_is_one_the_server_accepts(setting) -> None:
     # An operator who widened DASHBOARD_ALLOWED_HOSTS, or dropped the loopback names from it,
@@ -415,6 +419,15 @@ def test_the_host_is_loopback_unless_the_setting_rules_it_out() -> None:
     assert cli.choose_host("localhost,127.0.0.1,::1,dash.lan") == "127.0.0.1"
     assert cli.choose_host("dash.lan") == "dash.lan"
     assert cli.choose_host("::1") == "[::1]"
+    # A Host header is ASCII: a browser sends a punycode name, never this spelling of it.
+    assert cli.choose_host("dash.例 dash.lan") == "dash.lan"
+
+
+def test_a_host_that_cannot_be_sent_is_a_fetch_error(stub) -> None:
+    error = _fetch_error(url=stub.url, host="dash.例")
+
+    assert error.kind == "unreachable"
+    assert stub.hosts == []
 
 
 def test_the_url_names_the_port_the_image_serves_on() -> None:
@@ -538,6 +551,42 @@ def test_the_real_app_payload_renders() -> None:
     assert labels
     for label in labels:
         assert label in out
+
+
+def test_the_real_app_live_payload_renders(monkeypatch) -> None:
+    # The failing-sources payload above has null percents and no `live` source, so a renamed
+    # `percent`, `resets_at` or `source` key in app/main.py would leave it green. This one has
+    # each source publish a live snapshot first.
+    now = datetime.now(timezone.utc)
+
+    def window(percent: float) -> SimpleNamespace:
+        return SimpleNamespace(percent=percent,
+                               resets_at=now + timedelta(days=4, hours=8, minutes=30))
+
+    claude = SimpleNamespace(five_hour=None, seven_day=window(7.0),
+                             seven_day_fable=window(2.0), subscription_type="ultra")
+    codex = SimpleNamespace(five_hour=window(0.0), seven_day=window(0.0), plan_type="plus")
+    activity = SimpleNamespace(last_activity=now - timedelta(minutes=3), data_root_exists=True)
+    published = {
+        "_claude_quota_source": claude,
+        "_codex_quota_source": codex,
+        "_claude_activity_source": activity,
+        "_codex_activity_source": activity,
+    }
+    for name, snapshot in published.items():
+        source = SourceRefresher(name, lambda snapshot=snapshot: snapshot, 30.0)
+        source.refresh_once()
+        monkeypatch.setattr(main, name, source)
+
+    payload = TestClient(main.app, base_url="http://127.0.0.1:8765").get("/api/usage").json()
+    out = cli.render(payload, now=now, colour=False)
+
+    assert out.startswith("Claude Code  ultra · live · active 3m 0s ago\n")
+    assert "\n\nCodex  plus · live · active 3m 0s ago\n" in out
+    assert "7.0%   resets in 4d 8h" in out
+    assert "2.0%   resets in 4d 8h" in out
+    assert out.count("0.0%   resets in 4d 8h") == 2
+    assert cli.exit_status(payload) == 0
 
 
 def test_python_dash_m_runs_it() -> None:

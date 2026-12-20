@@ -289,8 +289,10 @@ def choose_host(setting: str | None) -> str:
     if not entries or "*" in entries or any(_bare_host(e) == LOOPBACK for e in entries):
         return LOOPBACK
     for entry in entries:
-        if "*" in entry:
-            continue  # a pattern the server drops rather than matches
+        # Skip what the server drops (a pattern, or an entry it reduces to nothing, like a stray
+        # "[" or ":8765") and what a Host header cannot carry (a browser sends punycode).
+        if "*" in entry or not entry.isascii() or not _bare_host(entry):
+            continue
         if entry.count(":") > 1 and not entry.startswith("["):
             return f"[{entry}]"  # an IPv6 literal, written as a Host header must carry it
         return entry
@@ -348,6 +350,9 @@ def fetch_usage(
         raise FetchError("unreachable") from None
     except http.client.HTTPException:
         raise FetchError("invalid") from None
+    except ValueError:
+        # http.client refuses a header it cannot encode before it sends anything.
+        raise FetchError("unreachable") from None
     return _payload(body)
 
 
