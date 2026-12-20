@@ -9,11 +9,20 @@ boundary already bounds them, but a terminal is a worse place than a DOM for one
 
 from __future__ import annotations
 
+import json
+import socket
+import threading
+import time
+import urllib.parse
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
-from app import cli
+from app import cli, main
+
+REPO = Path(__file__).resolve().parent.parent
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 
@@ -252,3 +261,166 @@ def test_hostile_shapes_never_raise(section) -> None:
 
     assert out.split("\n\n")[1].startswith("Codex  ")
     assert cli.exit_status(payload) == 2
+
+
+# ---------------------------------------------------------------------------------- fetching
+
+
+class Stub:
+    """What the loopback stub answers with, and the `Host` of every request it saw."""
+
+    def __init__(self) -> None:
+        self.status = 200
+        self.body = json.dumps(live_payload()).encode()
+        self.trickle = False
+        self.hosts: list[str | None] = []
+        self.url = ""
+
+
+@pytest.fixture
+def stub() -> Stub:
+    state = Stub()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - the stdlib's name
+            state.hosts.append(self.headers.get("Host"))
+            try:
+                if state.trickle:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "1000")
+                    self.end_headers()
+                    for _ in range(20):
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                        time.sleep(0.2)
+                    return
+                self.send_response(state.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(state.body)))
+                self.end_headers()
+                self.wfile.write(state.body)
+            except OSError:
+                pass  # the client gave up first, which is what some tests are for
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
+    state.url = f"http://127.0.0.1:{server.server_address[1]}/api/usage"
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+def _closed_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _fetch_error(**kwargs) -> cli.FetchError:
+    with pytest.raises(cli.FetchError) as caught:
+        cli.fetch_usage(**kwargs)
+    return caught.value
+
+
+def test_fetch_returns_the_payload(stub) -> None:
+    assert cli.fetch_usage(stub.url, host="127.0.0.1") == live_payload()
+    assert stub.hosts == ["127.0.0.1"]
+
+
+def test_fetch_never_uses_a_proxy(stub, monkeypatch) -> None:
+    # The container's own environment names the egress proxy for every request; a loopback
+    # request sent there is refused (405 for plain http). NO_PROXY covers loopback today, but
+    # the CLI must not lean on it.
+    dead = f"http://127.0.0.1:{_closed_port()}"
+    for name in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(name, dead)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+    assert cli.fetch_usage(stub.url, host="127.0.0.1") == live_payload()
+    assert stub.hosts == ["127.0.0.1"]
+
+
+def test_a_non_200_is_a_status_failure(stub) -> None:
+    stub.status = 403
+    stub.body = b'{"detail": "host not allowed"}'
+
+    error = _fetch_error(url=stub.url, host="127.0.0.1")
+
+    assert (error.kind, error.status) == ("status", 403)
+    assert "403" in error.message
+
+
+def test_a_closed_port_is_unreachable() -> None:
+    error = _fetch_error(url=f"http://127.0.0.1:{_closed_port()}/api/usage", host="127.0.0.1")
+
+    assert error.kind == "unreachable"
+
+
+def _json_of_length(n: int) -> bytes:
+    body = b'{"a": "' + b"x" * (n - 9) + b'"}'
+    assert len(body) == n
+    return body
+
+
+def test_an_oversize_body_is_refused(stub) -> None:
+    stub.body = _json_of_length(1025)
+    assert _fetch_error(url=stub.url, host="127.0.0.1", max_bytes=1024).kind == "too-large"
+
+    stub.body = _json_of_length(1024)
+    assert cli.fetch_usage(stub.url, host="127.0.0.1", max_bytes=1024) == {"a": "x" * 1015}
+
+
+def test_a_trickling_body_hits_the_deadline(stub) -> None:
+    stub.trickle = True
+    started = time.monotonic()
+
+    error = _fetch_error(url=stub.url, host="127.0.0.1", deadline_seconds=1.0)
+
+    assert error.kind == "deadline"
+    assert time.monotonic() - started < 3.0
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[1, 2]", b'{"a": NaN}', b"\xff\xfe"])
+def test_a_body_that_is_not_a_payload_is_invalid(stub, body) -> None:
+    stub.body = body
+
+    assert _fetch_error(url=stub.url, host="127.0.0.1").kind == "invalid"
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [None, "", "localhost,127.0.0.1,::1", "localhost,127.0.0.1,::1,192.168.1.10", "dash.lan",
+     "DASH.LAN.", "dash.lan:8765", "*", "[::1]", "::1, dash.lan", "*.example.com dash.lan"],
+)
+def test_the_host_sent_is_one_the_server_accepts(setting) -> None:
+    # An operator who widened DASHBOARD_ALLOWED_HOSTS, or dropped the loopback names from it,
+    # still gets a view rather than the server's 403.
+    assert main.host_allowed(cli.choose_host(setting), main.parse_allowed_hosts(setting))
+
+
+def test_the_host_is_loopback_unless_the_setting_rules_it_out() -> None:
+    assert cli.choose_host(None) == "127.0.0.1"
+    assert cli.choose_host("localhost,127.0.0.1,::1,dash.lan") == "127.0.0.1"
+    assert cli.choose_host("dash.lan") == "dash.lan"
+    assert cli.choose_host("::1") == "[::1]"
+
+
+def test_the_url_names_the_port_the_image_serves_on() -> None:
+    # If the image's CMD ever serves elsewhere, the CLI would only ever say "unreachable".
+    cmd = next(
+        line for line in (REPO / "Dockerfile").read_text(encoding="utf-8").splitlines()
+        if line.startswith("CMD ")
+    )
+    argv = json.loads(cmd.removeprefix("CMD "))
+    url = urllib.parse.urlsplit(cli.USAGE_URL)
+
+    assert (url.hostname, url.port, url.path) == (
+        "127.0.0.1", int(argv[argv.index("--port") + 1]), "/api/usage"
+    )

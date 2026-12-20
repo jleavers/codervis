@@ -23,9 +23,24 @@ word them, and colour on ``colorFor``'s lime -> amber -> coral ramp.
 from __future__ import annotations
 
 import colorsys
+import http.client
+import json
 import math
+import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
+
+from app import budget
+
+# The server's own listener inside the container: the image's CMD serves on this port whatever
+# DASHBOARD_BIND and DASHBOARD_PORT publish it as on the host.
+USAGE_URL = "http://127.0.0.1:8000/api/usage"
+LOOPBACK = "127.0.0.1"
+# A new read gets a byte cap and a deadline (CLAUDE.md). The live payload is about 2 KB.
+MAX_BYTES = 256 * 1024
+DEADLINE_SECONDS = 5.0
 
 # The longest any payload string may print as. The fixed vocabulary's longest message is 42.
 TEXT_LIMIT = 80
@@ -217,3 +232,115 @@ def exit_status(payload: dict) -> int:
         if _enabled(section) and section.get("source") != "live":
             return 2
     return 0
+
+
+# ---------------------------------------------------------------------------- asking the server
+
+
+class FetchError(Exception):
+    """The dashboard could not be asked, or did not answer with a usage payload.
+
+    ``message`` is fixed text per ``kind``, never an exception's own: a status code is the only
+    thing in it that came from the other end.
+    """
+
+    MESSAGES = {
+        "unreachable": "could not connect to the dashboard's server in this container",
+        "deadline": "the dashboard did not answer in time",
+        "too-large": "the dashboard's answer was larger than a usage payload can be",
+        "invalid": "the dashboard's answer was not a usage payload",
+    }
+
+    def __init__(self, kind: str, status: int | None = None) -> None:
+        super().__init__(kind)
+        self.kind = kind
+        self.status = status
+
+    @property
+    def message(self) -> str:
+        if self.kind == "status":
+            return f"the dashboard answered HTTP {self.status} rather than its usage"
+        return self.MESSAGES.get(self.kind, self.MESSAGES["invalid"])
+
+
+def _bare_host(entry: str) -> str:
+    """An allow-list entry as ``app.main._normalise_host`` compares it."""
+    host = entry.strip().lower()
+    if host.startswith("["):
+        address, closed, _ = host.partition("]")
+        host = address[1:] if closed else ""
+    elif host.count(":") == 1:
+        host = host.partition(":")[0]
+    return host.rstrip(".")
+
+
+def choose_host(setting: str | None) -> str:
+    """A ``Host`` the server serves, given its ``DASHBOARD_ALLOWED_HOSTS``.
+
+    Loopback when the setting admits it, which the default does; otherwise the first name the
+    operator listed, since the server matches names whole and has no notion of "local".
+    """
+    entries = (setting or "").replace(",", " ").split()
+    if not entries or "*" in entries or any(_bare_host(e) == LOOPBACK for e in entries):
+        return LOOPBACK
+    for entry in entries:
+        if "*" in entry:
+            continue  # a pattern the server drops rather than matches
+        if entry.count(":") > 1 and not entry.startswith("["):
+            return f"[{entry}]"  # an IPv6 literal, written as a Host header must carry it
+        return entry
+    return LOOPBACK
+
+
+def _refuse_constant(name: str) -> None:
+    raise ValueError(f"{name} is not JSON the server sends")
+
+
+def _payload(body: bytes) -> dict:
+    try:
+        payload = json.loads(body.decode("utf-8"), parse_constant=_refuse_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise FetchError("invalid") from None
+    if not isinstance(payload, dict):
+        raise FetchError("invalid")
+    return payload
+
+
+def fetch_usage(
+    url: str = USAGE_URL,
+    *,
+    host: str,
+    max_bytes: int = MAX_BYTES,
+    deadline_seconds: float = DEADLINE_SECONDS,
+) -> dict:
+    """The server's ``/api/usage``, read under a byte cap and a total deadline.
+
+    Proxies are switched off rather than left to ``NO_PROXY``: the container's environment
+    names the egress proxy for every request, and that proxy refuses plain ``http://``.
+    """
+    deadline = budget.deadline_in(deadline_seconds)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(url, headers={"Host": host, "Accept": "application/json"})
+    try:
+        with opener.open(request, timeout=budget.remaining(deadline, deadline_seconds)) as resp:
+            if resp.status != 200:
+                raise FetchError("status", resp.status)
+            body = budget.read_capped(resp, max_bytes=max_bytes, deadline=deadline)
+    except FetchError:
+        raise
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise FetchError("status", exc.code) from None
+    except budget.BudgetExceeded:
+        # Which bound tripped, from the clock rather than from the exception's text.
+        raise FetchError("deadline" if time.monotonic() >= deadline else "too-large") from None
+    except TimeoutError:
+        raise FetchError("deadline") from None
+    except urllib.error.URLError as exc:
+        timed_out = isinstance(exc.reason, TimeoutError)
+        raise FetchError("deadline" if timed_out else "unreachable") from None
+    except OSError:
+        raise FetchError("unreachable") from None
+    except http.client.HTTPException:
+        raise FetchError("invalid") from None
+    return _payload(body)
