@@ -22,10 +22,13 @@ word them, and colour on ``colorFor``'s lime -> amber -> coral ramp.
 
 from __future__ import annotations
 
+import argparse
 import colorsys
 import http.client
 import json
 import math
+import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -38,6 +41,8 @@ from app import budget
 # DASHBOARD_BIND and DASHBOARD_PORT publish it as on the host.
 USAGE_URL = "http://127.0.0.1:8000/api/usage"
 LOOPBACK = "127.0.0.1"
+# The server's own name for its Host allow-list, which the container's environment carries.
+ALLOWED_HOSTS_ENV = "DASHBOARD_ALLOWED_HOSTS"
 # A new read gets a byte cap and a deadline (CLAUDE.md). The live payload is about 2 KB.
 MAX_BYTES = 256 * 1024
 DEADLINE_SECONDS = 5.0
@@ -344,3 +349,45 @@ def fetch_usage(
     except http.client.HTTPException:
         raise FetchError("invalid") from None
     return _payload(body)
+
+
+# ---------------------------------------------------------------------------- the command
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # argparse's own status is 2, which here means "a provider is unavailable".
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: error: {message}\n")
+
+
+def _parser() -> argparse.ArgumentParser:
+    return _Parser(
+        prog="python -m app.cli",
+        description=(
+            "Print the dashboard's usage view: each provider's plan, state, last activity and "
+            "quota windows, read from the running server in this container. Exit status: 0 "
+            "when every enabled provider is live, 2 when one is unavailable, 1 when the "
+            "dashboard could not be read."
+        ),
+    )
+
+
+def _use_colour() -> bool:
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def main(argv: list[str] | None = None) -> int:
+    _parser().parse_args(argv)
+    host = choose_host(os.environ.get(ALLOWED_HOSTS_ENV))
+    try:
+        payload = fetch_usage(host=host)
+    except FetchError as exc:
+        print(f"codervis: {exc.message}", file=sys.stderr)
+        return 1
+    print(render(payload, now=datetime.now(timezone.utc), colour=_use_colour()))
+    return exit_status(payload)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

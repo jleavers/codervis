@@ -588,10 +588,13 @@ curl http://localhost:8765/healthz
 # One-shot JSON snapshot (same payload SSE pushes)
 curl http://localhost:8765/api/usage
 
+# The same view as text, from the running dashboard (exit 0 live, 2 a provider unavailable, 1 unreadable)
+docker exec -t codervis python -m app.cli
+
 # Automated tests
 python -m pip install --require-hashes -r requirements-dev.txt
 python -m pytest
-python -m py_compile app/main.py app/quota.py app/activity_gate.py app/claude_activity.py app/codex_quota.py app/codex_activity.py app/refresh.py app/budget.py app/server.py app/egress.py app/ingress.py
+python -m py_compile app/main.py app/quota.py app/activity_gate.py app/claude_activity.py app/codex_quota.py app/codex_activity.py app/refresh.py app/budget.py app/server.py app/egress.py app/ingress.py app/cli.py
 
 # Egress bound, from inside the running dashboard container
 docker compose exec codervis python -m app.egress check

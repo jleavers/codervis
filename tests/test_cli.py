@@ -9,16 +9,21 @@ boundary already bounds them, but a terminal is a worse place than a DOM for one
 
 from __future__ import annotations
 
+import ast
 import json
 import socket
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app import cli, main
 
@@ -424,3 +429,121 @@ def test_the_url_names_the_port_the_image_serves_on() -> None:
     assert (url.hostname, url.port, url.path) == (
         "127.0.0.1", int(argv[argv.index("--port") + 1]), "/api/usage"
     )
+
+
+# ---------------------------------------------------------------------------------- the command
+
+
+def _serve(monkeypatch, payload) -> None:
+    def fetch(*args, **kwargs):
+        if isinstance(payload, Exception):
+            raise payload
+        return payload
+
+    monkeypatch.setattr(cli, "fetch_usage", fetch)
+
+
+def test_main_exit_statuses(monkeypatch, capsys) -> None:
+    _serve(monkeypatch, live_payload())
+    assert cli.main([]) == 0
+    assert "Claude Code  ultra · live" in capsys.readouterr().out
+
+    unavailable = live_payload()
+    unavailable["codex"].update(source="unavailable", source_error="upstream timed out")
+    _serve(monkeypatch, unavailable)
+    assert cli.main([]) == 2
+    assert "unavailable: upstream timed out" in capsys.readouterr().out
+
+    _serve(monkeypatch, cli.FetchError("unreachable"))
+    assert cli.main([]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"codervis: {cli.FetchError('unreachable').message}\n"
+
+
+def test_a_failure_never_prints_exception_text(monkeypatch, capsys) -> None:
+    def refuse(self, *args, **kwargs):
+        raise OSError("Bearer SECRET-TOKEN-TEXT")
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", refuse)
+
+    assert cli.main([]) == 1
+    captured = capsys.readouterr()
+    assert "SECRET-TOKEN-TEXT" not in captured.out + captured.err
+    assert captured.err.startswith("codervis: ")
+
+
+def test_an_unknown_argument_exits_1(capsys) -> None:
+    # 2 means "rendered, but a provider is unavailable", so a usage error cannot share it.
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["--bogus"])
+    assert caught.value.code == 1
+
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["--help"])
+    assert caught.value.code == 0
+
+
+def test_no_colour_off_a_terminal_or_under_no_color(monkeypatch, capsys) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    _serve(monkeypatch, live_payload())
+
+    cli.main([])
+    assert "\x1b" not in capsys.readouterr().out
+
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    cli.main([])
+    assert "\x1b[38;2;" in capsys.readouterr().out
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    cli.main([])
+    assert "\x1b" not in capsys.readouterr().out
+
+
+def test_the_cli_reads_the_servers_own_setting() -> None:
+    assert cli.ALLOWED_HOSTS_ENV == main.ALLOWED_HOSTS_ENV
+
+
+def test_the_cli_imports_nothing_that_reads_a_credential() -> None:
+    # Holding no quota client, activity reader or `app.main` is what keeps the CLI from ever
+    # becoming a second cadence at which a token goes upstream.
+    tree = ast.parse((REPO / "app" / "cli.py").read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "a relative import"
+            if node.module == "app":
+                imported |= {f"app.{alias.name}" for alias in node.names}
+            else:
+                imported.add(node.module)
+    assert "app.budget" in imported, "no imports found; is this the CLI?"
+    stdlib = set(sys.stdlib_module_names)
+    outside = {name for name in imported if name != "app.budget"
+               and name.split(".")[0] not in stdlib}
+    assert not outside, sorted(outside)
+
+
+def test_the_real_app_payload_renders() -> None:
+    # Canned payloads would stay green through a renamed key in app/main.py; this one is the
+    # app's own, served with every source failing as it does in this suite.
+    payload = TestClient(main.app, base_url="http://127.0.0.1:8765").get("/api/usage").json()
+
+    out = cli.render(payload, now=NOW, colour=False)
+
+    assert out.startswith("Claude Code  ")
+    assert "\n\nCodex  " in out
+    labels = [w["label"] for key in ("claude", "codex") for w in payload[key]["windows"]]
+    assert labels
+    for label in labels:
+        assert label in out
+
+
+def test_python_dash_m_runs_it() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "app.cli", "--help"],
+        cwd=REPO, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "usage" in result.stdout
