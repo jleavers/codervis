@@ -18,6 +18,7 @@ fits together, and is written for an agent working here but reads as well for a 
 │   ├── server.py        # The server the image launches, and its request/connection bound
 │   ├── egress.py        # Allow-listing CONNECT proxy: the dashboard's only route out
 │   ├── ingress.py       # Relay that publishes the dashboard's port
+│   ├── cli.py           # Terminal view of the usage payload, read from the running server
 │   ├── templates/
 │   │   └── index.html
 │   └── static/

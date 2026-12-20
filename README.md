@@ -111,6 +111,10 @@ container restarts, and do not affect other browsers. codervis does not
 estimate quota usage from local transcripts; it reads only their timestamps
 and metadata, to show each agent's last local activity.
 
+Already in a shell on the host? `docker exec -t codervis python -m app.cli`
+prints the same view as text: see [Check usage from a
+shell](docs/operations.md#check-usage-from-a-shell).
+
 ## Security in brief
 
 - **There is no login, so who can reach the dashboard is its access control.**

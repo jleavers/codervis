@@ -97,6 +97,43 @@ Anyone who can reach the port can read your dashboard: there is no login, and
 the list of names is not one. Widen it on a network you trust, and see
 [Security notes](security-model.md#security-notes) before you reach for a reverse proxy.
 
+## Check usage from a shell
+
+If you are already in a shell on the host, you can see the dashboard as text
+without a tunnel or a browser:
+
+```bash
+docker exec -t codervis python -m app.cli
+```
+
+```
+Claude Code  ultra · live · active 3m 12s ago
+  5-Hour Window               —
+  Weekly Window            7.0%   resets in 4d 8h
+  Weekly Window (Fable)    2.0%   resets in 4d 8h
+
+Codex  plus · live · active 2h 5m ago
+  5-Hour Window            0.0%   resets in 4h 12m
+  Weekly Window            0.0%   resets in 6d 23h
+```
+
+It runs inside the dashboard container and asks the running server for the
+same payload the browser gets, so it needs nothing installed on the host, works
+whatever `DASHBOARD_BIND` and `DASHBOARD_PORT` are, and shows what the browser
+would. It reads no credential and calls nothing upstream itself. A provider
+turned off with `CLAUDE_ENABLED` or `CODEX_ENABLED` prints as one `disabled`
+line.
+
+- **A shorter command:** `alias codervis='docker exec -t codervis python -m app.cli'`
+  in your shell's startup file.
+- **From another machine:** `ssh -t yourhost docker exec -t codervis python -m app.cli`.
+- **Plain text:** without `-t`, or with `NO_COLOR` set inside the container
+  (`docker exec -e NO_COLOR=1 ...`), the percentages are not coloured, which is
+  what you want in a pipe or a log.
+- **In a script:** the exit status is `0` when every enabled provider is live,
+  `2` when one is unavailable (its line says why), and `1` when the dashboard
+  could not be read at all, with the reason on stderr.
+
 ## Check the egress bound
 
 The dashboard's container should have no way off this host except the `egress` proxy, and that
